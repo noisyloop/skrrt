@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>skkrt</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #0b0f14; color: #e8eef5;
+    touch-action: none; -webkit-user-select: none; user-select: none;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .overlay { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; pointer-events: none; }
+  #over {
+    display: none; background: rgba(0, 0, 0, 0.65); padding: 22px 28px; border-radius: 14px;
+    min-width: 240px; max-width: 88vw; box-sizing: border-box;
+  }
+  #over h1 { margin: 0 0 8px; font-size: 34px; letter-spacing: 2px; color: #ff4d4d; }
+  #over p { margin: 6px 0; }
+  #over .sub { opacity: 0.75; font-size: 14px; }
+  #pause {
+    display: none; font-size: 30px; font-weight: 700; letter-spacing: 3px;
+    background: rgba(0, 0, 0, 0.5); padding: 14px 24px; border-radius: 12px;
+  }
+  #hint {
+    bottom: 16px; top: auto; transform: translateX(-50%); font-size: 14px; line-height: 1.4;
+    background: rgba(0, 0, 0, 0.5); padding: 8px 14px; border-radius: 10px; width: max-content; max-width: 92vw;
+    transition: opacity 0.8s;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="over" class="overlay">
+  <h1 id="reason">Crashed!</h1>
+  <p id="final"></p>
+  <p class="sub">Press Space or tap to drive again</p>
+</div>
+<div id="pause" class="overlay">PAUSED</div>
+<div id="hint" class="overlay">Keys: &uarr; gas &middot; &darr; brake &middot; &larr; &rarr; steer &middot; P pause<br>Touch: hold left/right to steer, top-middle gas, bottom-middle brake</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const overEl = document.getElementById('over');
+  const reasonEl = document.getElementById('reason');
+  const finalEl = document.getElementById('final');
+  const pauseEl = document.getElementById('pause');
+  const hintEl = document.getElementById('hint');
+
+  // ---- Logical world (scaled to fit any window) ----
+  const W = 360, H = 640;
+  const ROAD_L = 50, MID = 180, ROAD_R = 310;   // road edges and centre line
+  const LINE_HALF = 1.5;                         // half the stroke width of a lane line
+  const CAR_W = 36, CAR_H = 64;                  // two-seater footprint
+  const PLAYER_Y = H - 130;
+  const COLORS = ['#3b82f6', '#22c55e', '#eab308', '#a855f7', '#f97316', '#e5e7eb', '#14b8a6'];
+
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const pick = arr => arr[(Math.random() * arr.length) | 0];
+
+  let scale = 1, offX = 0, offY = 0, dpr = 1;
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    const cw = window.innerWidth, ch = window.innerHeight;
+    canvas.width = Math.floor(cw * dpr);
+    canvas.height = Math.floor(ch * dpr);
+    scale = Math.min(cw / W, ch / H);
+    offX = (cw - W * scale) / 2;
+    offY = (ch - H * scale) / 2;
+  }
+
+  // ---- Persistent best score (optional, per browser) ----
+  let best = 0;
+  try { best = parseInt(localStorage.getItem('skkrt-best'), 10) || 0; } catch (e) {}
+
+  // ---- Game state ----
+  let state = 'playing';     // 'playing' | 'paused' | 'over'
+  let P, traffic, oncoming, dist, nextSpawn, oncomingT, flash, warn, overAt;
+
+  function reset() {
+    P = { x: (MID + ROAD_R) / 2, vx: 0, v: 240 };   // start centred in your lane, already rolling
+    traffic = [];     // same-direction cars in your lane
+    oncoming = [];    // opposite-direction cars in the other lane (visual only)
+    dist = 0;
+    nextSpawn = 160;
+    oncomingT = 0.4;
+    flash = 0;
+    warn = false;
+    state = 'playing';
+    overEl.style.display = 'none';
+    pauseEl.style.display = 'none';
+  }
+
+  function lose(msg) {
+    state = 'over';
+    overAt = performance.now();
+    const m = Math.floor(dist / 20);
+    const isNew = m > best;
+    if (isNew) {
+      best = m;
+      try { localStorage.setItem('skkrt-best', String(best)); } catch (e) {}
+    }
+    reasonEl.textContent = msg;
+    finalEl.textContent = 'Distance ' + m + ' m  ·  Best ' + best + ' m' + (isNew ? '  ★ new best!' : '');
+    overEl.style.display = 'block';
+    flash = 0.35;
+  }
+
+  function setPaused(p) {
+    if (state === 'over') return;
+    state = p ? 'paused' : 'playing';
+    pauseEl.style.display = p ? 'block' : 'none';
+  }
+
+  // ---- Input: keyboard + multi-touch zones ----
+  const keys = Object.create(null);
+  const pointers = new Map();   // pointerId -> zone name
+  const CONTROL_CODES = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space']);
+
+  function zoneAt(x, y) {
+    const fx = x / window.innerWidth, fy = y / window.innerHeight;
+    if (fx < 0.34) return 'left';
+    if (fx > 0.66) return 'right';
+    return fy < 0.5 ? 'gas' : 'brake';
+  }
+  function touchZones() {
+    const z = { left: false, right: false, gas: false, brake: false };
+    for (const zn of pointers.values()) z[zn] = true;
+    return z;
+  }
+  function hideHint() { hintEl.style.opacity = '0'; }
+
+  window.addEventListener('keydown', e => {
+    if (CONTROL_CODES.has(e.code)) e.preventDefault();
+    keys[e.code] = true;
+    if ((e.code === 'Space' || e.code === 'Enter') && state === 'over' && performance.now() - overAt > 400) reset();
+    if (e.code === 'KeyP') {
+      if (state === 'playing') setPaused(true);
+      else if (state === 'paused') setPaused(false);
+    }
+    hideHint();
+  });
+  window.addEventListener('keyup', e => { keys[e.code] = false; });
+  window.addEventListener('blur', () => {
+    for (const k in keys) keys[k] = false;
+    pointers.clear();
+    setPaused(true);
+  });
+
+  window.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    if (state === 'over') { if (performance.now() - overAt > 400) reset(); }
+    else if (state === 'paused') setPaused(false);
+    pointers.set(e.pointerId, zoneAt(e.clientX, e.clientY));
+    hideHint();
+  });
+  window.addEventListener('pointermove', e => {
+    if (pointers.has(e.pointerId)) pointers.set(e.pointerId, zoneAt(e.clientX, e.clientY));
+  });
+  const release = e => pointers.delete(e.pointerId);
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+  window.addEventListener('resize', resize);
+
+  // ---- Spawning ----
+  function spawnOwn() {
+    // keep the spawn point clear so the lane is always passable
+    if (traffic.some(c => c.y < 20)) return false;
+    const lo = MID + LINE_HALF + CAR_W / 2 + 3;
+    const hi = ROAD_R - LINE_HALF - CAR_W / 2 - 3;
+    traffic.push({
+      x: rand(lo, hi),
+      y: -CAR_H - 30,
+      u: Math.max(30, P.v * rand(0.35, 0.9)),  // their speed along the road
+      color: pick(COLORS)
+    });
+    return true;
+  }
+
+  function spawnOncoming() {
+    if (oncoming.some(c => c.y < 120)) return;
+    const lo = ROAD_L + LINE_HALF + CAR_W / 2 + 3;
+    const hi = MID - LINE_HALF - CAR_W / 2 - 3;
+    oncoming.push({
+      x: rand(lo, hi),
+      y: -CAR_H - 30,
+      u: rand(150, 260),
+      color: pick(COLORS)
+    });
+  }
+
+  // ---- Update ----
+  function update(dt) {
+    const z = touchZones();
+    const left  = keys.ArrowLeft || keys.KeyA || z.left;
+    const right = keys.ArrowRight || keys.KeyD || z.right;
+    const gas   = keys.ArrowUp || keys.KeyW || z.gas;
+    const brake = keys.ArrowDown || keys.KeyS || z.brake;
+    const steer = (right ? 1 : 0) - (left ? 1 : 0);
+
+    // Speed
+    if (gas) P.v += 260 * dt;
+    else if (brake) P.v -= 420 * dt;
+    else P.v += (200 - P.v) * Math.min(1, 0.8 * dt);
+    P.v = clamp(P.v, 0, 640);
+
+    // Steering with a bit of inertia
+    P.vx += steer * 1400 * dt;
+    P.vx *= Math.exp(-6 * dt);
+    P.vx = clamp(P.vx, -260, 260);
+    P.x += P.vx * dt;
+
+    dist += P.v * dt;
+
+    // Lane rules: touching either lane line loses instantly
+    const L = P.x - CAR_W / 2, R = P.x + CAR_W / 2;
+    warn = (L - (MID + LINE_HALF) < 5) || ((ROAD_R - LINE_HALF) - R < 5);
+    if (L <= MID + LINE_HALF) { lose('You left your lane!'); return; }
+    if (R >= ROAD_R - LINE_HALF) { lose('You left your lane!'); return; }
+
+    // Traffic movement (screen-relative: road scrolls past at your speed)
+    for (const c of traffic) c.y += (P.v - c.u) * dt;
+    for (const c of oncoming) c.y += (P.v + c.u) * dt;
+    traffic = traffic.filter(c => c.y > -CAR_H - 120 && c.y < H + 120);
+    oncoming = oncoming.filter(c => c.y < H + 120);
+
+    // Spawns
+    if (dist >= nextSpawn) {
+      nextSpawn = spawnOwn()
+        ? dist + rand(200, 360) * Math.max(0.6, 1 - dist / 15000)
+        : dist + 25;
+    }
+    oncomingT -= dt;
+    if (oncomingT <= 0) { spawnOncoming(); oncomingT = rand(0.35, 0.9); }
+
+    // Crash check against your lane's traffic
+    for (const c of traffic) {
+      if (Math.abs(c.x - P.x) < CAR_W - 4 && Math.abs(c.y - PLAYER_Y) < CAR_H - 4) {
+        lose('Crashed!');
+        return;
+      }
+    }
+  }
+
+  // ---- Drawing ----
+  function drawCar(x, y, color, facingUp, stripe) {
+    const l = x - CAR_W / 2, t = y - CAR_H / 2, w = CAR_W, h = CAR_H;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(l + 3, t + 4, w, h);
+
+    ctx.fillStyle = '#111';                       // wheels
+    ctx.fillRect(l - 3, t + 10, 4, 13); ctx.fillRect(l + w - 1, t + 10, 4, 13);
+    ctx.fillRect(l - 3, t + h - 23, 4, 13); ctx.fillRect(l + w - 1, t + h - 23, 4, 13);
+
+    ctx.fillStyle = color;                        // body
+    ctx.fillRect(l, t, w, h);
+    if (stripe) { ctx.fillStyle = '#ffffff'; ctx.fillRect(x - 3, t, 6, h); }
+
+    ctx.fillStyle = '#1c2633';                    // windshield (front half)
+    ctx.fillRect(l + 4, facingUp ? t + 14 : t + h - 28, w - 8, 14);
+
+    ctx.fillStyle = '#0a0c10';                    // two seats
+    ctx.beginPath(); ctx.arc(x - 8, y + 4, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + 8, y + 4, 4.5, 0, Math.PI * 2); ctx.fill();
+
+    const frontY = facingUp ? t : t + h - 3;      // headlights
+    const rearY  = facingUp ? t + h - 3 : t;      // taillights
+    ctx.fillStyle = '#fff3b0';
+    ctx.fillRect(l + 2, frontY, 7, 3); ctx.fillRect(l + w - 9, frontY, 7, 3);
+    ctx.fillStyle = '#ff3b3b';
+    ctx.fillRect(l + 2, rearY, 7, 3); ctx.fillRect(l + w - 9, rearY, 7, 3);
+  }
+
+  function render() {
+    // letterbox background
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#0b0f14';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+
+    // grass
+    ctx.fillStyle = '#2e7d3a';
+    ctx.fillRect(0, 0, W, H);
+
+    // roadside posts scroll with distance so speed is readable
+    ctx.fillStyle = '#25692f';
+    const off = dist % 90;
+    for (let y = -90 + off; y < H + 90; y += 90) {
+      ctx.fillRect(0, y, 14, 46);
+      ctx.fillRect(W - 14, y, 14, 46);
+    }
+
+    // asphalt
+    ctx.fillStyle = '#3c424b';
+    ctx.fillRect(ROAD_L, 0, ROAD_R - ROAD_L, H);
+
+    // your lane, slightly lighter
+    ctx.fillStyle = 'rgba(255,255,255,0.04)';
+    ctx.fillRect(MID, 0, ROAD_R - MID, H);
+
+    // lane lines
+    ctx.fillStyle = '#f2f2f2';
+    ctx.fillRect(ROAD_L - LINE_HALF, 0, LINE_HALF * 2, H);
+    ctx.fillRect(ROAD_R - LINE_HALF, 0, LINE_HALF * 2, H);
+    ctx.fillStyle = warn ? '#ff3b3b' : '#ffd23f';   // centre line (turns red when you are close)
+    ctx.fillRect(MID - LINE_HALF, 0, LINE_HALF * 2, H);
+    if (warn) {
+      ctx.fillStyle = '#ff3b3b';
+      ctx.fillRect(ROAD_R - LINE_HALF, 0, LINE_HALF * 2, H);
+    }
+
+    // traffic
+    for (const c of oncoming) drawCar(c.x, c.y, c.color, false, false);
+    for (const c of traffic) drawCar(c.x, c.y, c.color, true, false);
+
+    // you
+    drawCar(P.x, PLAYER_Y, '#ff3b3b', true, true);
+
+    // HUD
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(8, 8, 206, 56);
+    ctx.fillStyle = '#ffffff';
+    ctx.textBaseline = 'top';
+    ctx.font = 'bold 18px monospace';
+    ctx.fillText(Math.round(P.v * 0.45) + ' km/h', 16, 14);
+    ctx.font = '13px monospace';
+    ctx.fillText(Math.floor(dist / 20) + ' m  ·  best ' + best + ' m', 16, 40);
+
+    // crash/lane flash
+    if (flash > 0) {
+      ctx.fillStyle = 'rgba(255,0,0,' + (flash * 0.8).toFixed(3) + ')';
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  // ---- Loop ----
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(1 / 30, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (state === 'playing') update(dt);
+    if (flash > 0) flash = Math.max(0, flash - dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  resize();
+  reset();
+  setTimeout(hideHint, 8000);
+  requestAnimationFrame(frame);
+
+  // exposed for testing only
+  window.__skkrt = { get state() { return state; }, get player() { return P; } };
+})();
+</script>
+</body>
+</html>
